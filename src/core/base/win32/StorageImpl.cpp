@@ -737,115 +737,196 @@ bool TVPCreateFolders(const ttstr &folder)
 //---------------------------------------------------------------------------
 // tTVPLocalFileStream
 //---------------------------------------------------------------------------
+static constexpr tjs_uint kLocalFileReadCacheSize = 64 * 1024;
+
 tTVPLocalFileStream::tTVPLocalFileStream(const ttstr &origname,
-	const ttstr &localname, tjs_uint32 flag)
+        const ttstr &localname, tjs_uint32 flag)
     : MemBuffer(nullptr), FileName(localname), Handle(-1)
 {
-	tjs_uint32 access = flag & TJS_BS_ACCESS_MASK;
+        tjs_uint32 access = flag & TJS_BS_ACCESS_MASK;
 #ifdef __SWITCH__
-	// [K2S] diagnostics for save/load problems: log every access to a game's save folder
-	if (TJS_strstr(localname.c_str(), TJS_W("savedata")))
-		printf("[K2S] open(%u) %s\n", (unsigned)access, localname.AsStdString().c_str());
+        // [K2S] diagnostics for save/load problems: log every access to a game's save folder
+        if (TJS_strstr(localname.c_str(), TJS_W("savedata")))
+                printf("[K2S] open(%u) %s\n", (unsigned)access, localname.AsStdString().c_str());
 #endif
     if(access == TJS_BS_WRITE) {
         if (TVPCheckExistentLocalFile(localname)) {
         } else {
-			ttstr dirpath = TVPLocalExtractFilePath(localname);
-			const tjs_char *p = dirpath.c_str();
-			tjs_int i = dirpath.GetLen();
-			if (p[i-1] == TJS_W('/') || p[i-1] == TJS_W('\\')) i--;
-			dirpath = dirpath.SubString(0, i);
-			if (!TVPCheckExistentLocalFolder(dirpath) && !TVPCreateFolders(dirpath)) {
-				TVPThrowExceptionMessage(TVPCannotOpenStorage, origname);
-			}
-//			_lastFileSystemChanged = true;
+                        ttstr dirpath = TVPLocalExtractFilePath(localname);
+                        const tjs_char *p = dirpath.c_str();
+                        tjs_int i = dirpath.GetLen();
+                        if (p[i-1] == TJS_W('/') || p[i-1] == TJS_W('\\')) i--;
+                        dirpath = dirpath.SubString(0, i);
+                        if (!TVPCheckExistentLocalFolder(dirpath) && !TVPCreateFolders(dirpath)) {
+                                TVPThrowExceptionMessage(TVPCannotOpenStorage, origname);
+                        }
         }
-		MemBuffer = new tTVPMemoryStream();
-		return;
-	}
+                MemBuffer = new tTVPMemoryStream();
+                return;
+        }
 
-	unsigned int rw = 0;
-	switch(access)
-	{
-	case TJS_BS_READ:
-		rw |= O_RDONLY;				break;
-	case TJS_BS_WRITE:
-		rw |= O_RDWR | O_CREAT | O_TRUNC;	break;
-	case TJS_BS_APPEND:
-        rw |= O_APPEND;	    break;
-	case TJS_BS_UPDATE:
-		rw |= O_RDWR;			    break;
-	}
+        unsigned int rw = 0;
+        switch(access)
+        {
+        case TJS_BS_READ:
+                rw |= O_RDONLY;                         break;
+        case TJS_BS_WRITE:
+                rw |= O_RDWR | O_CREAT | O_TRUNC;       break;
+        case TJS_BS_APPEND:
+        rw |= O_APPEND;     break;
+        case TJS_BS_UPDATE:
+                rw |= O_RDWR;                       break;
+        }
 
-	tTJSNarrowStringHolder holder(localname.c_str());
-	Handle = open(holder, rw, 0666);
-	if (Handle < 0) {
-		if (access == TJS_BS_APPEND || access == TJS_BS_UPDATE) {
-			// use whole file writing
-			Handle = open(holder, O_RDONLY, 0666);
-			if (Handle >= 0) {
-				tjs_uint64 size = GetSize();
-				if (size < 4 * 1024 * 1024) { // only support file size <= 4M
-					MemBuffer = new tTVPMemoryStream();
-					MemBuffer->SetSize(size);
-					read(Handle, MemBuffer->GetInternalBuffer(), size);
-		}
-				close(Handle);
-				Handle = -1;
-			}
-		}
-		if (!MemBuffer)
-		TVPThrowExceptionMessage(TVPCannotOpenStorage, origname);
-	}
-	// push current tick as an environment noise
-	uint32_t tick = TVPGetRoughTickCount32();
-	TVPPushEnvironNoise(&tick, sizeof(tick));
+        tTJSNarrowStringHolder holder(localname.c_str());
+        if (access == TJS_BS_APPEND || access == TJS_BS_UPDATE) {
+                // use whole file in-memory buffering to avoid unbuffered byte-by-byte SD I/O
+                int rfd = open(holder, O_RDONLY, 0666);
+                if (rfd >= 0) {
+                        tjs_int64 endpos = lseek64(rfd, 0, SEEK_END);
+                        lseek64(rfd, 0, SEEK_SET);
+                        if (endpos >= 0 && endpos < 16 * 1024 * 1024) {
+                                MemBuffer = new tTVPMemoryStream();
+                                MemBuffer->SetSize((tjs_uint64)endpos);
+                                if (endpos > 0) {
+                                        read(rfd, MemBuffer->GetInternalBuffer(), (size_t)endpos);
+                                }
+                                if (access == TJS_BS_APPEND) {
+                                        MemBuffer->Seek(0, TJS_BS_SEEK_END);
+                                }
+                        }
+                        close(rfd);
+                }
+                if (!MemBuffer) {
+                        TVPThrowExceptionMessage(TVPCannotOpenStorage, origname);
+                }
+                uint32_t tick = TVPGetRoughTickCount32();
+                TVPPushEnvironNoise(&tick, sizeof(tick));
+                return;
+        }
+        Handle = open(holder, rw, 0666);
+        if (Handle < 0) {
+                TVPThrowExceptionMessage(TVPCannotOpenStorage, origname);
+        }
+        if (Handle >= 0 && access == TJS_BS_READ) {
+                UseReadCache = true;
+                ReadCacheBuf = new tjs_uint8[kLocalFileReadCacheSize];
+                tjs_int64 endpos = lseek64(Handle, 0, SEEK_END);
+                if (endpos >= 0) {
+                        CachedFileSize = (tjs_uint64)endpos;
+                        HasCachedSize = true;
+                }
+                lseek64(Handle, 0, SEEK_SET);
+        }
+        // push current tick as an environment noise
+        uint32_t tick = TVPGetRoughTickCount32();
+        TVPPushEnvironNoise(&tick, sizeof(tick));
 }
 //---------------------------------------------------------------------------
 bool TVPWriteDataToFile(const ttstr &filepath, const void *data, unsigned int len);
 tTVPLocalFileStream::~tTVPLocalFileStream()
 {
+    if (ReadCacheBuf) {
+                delete [] ReadCacheBuf;
+                ReadCacheBuf = nullptr;
+    }
     if(MemBuffer) {
-		if (!TVPWriteDataToFile(FileName, MemBuffer->GetInternalBuffer(), MemBuffer->GetSize())) {
-			delete MemBuffer;
-			ttstr filename(FileName);
-			FileName.~tTJSString();
-			free(this);
-			TVPThrowExceptionMessage(TJS_W("File Writing Error: %1"), filename);
-		}
-		delete MemBuffer;
+                if (!TVPWriteDataToFile(FileName, MemBuffer->GetInternalBuffer(), MemBuffer->GetSize())) {
+                        delete MemBuffer;
+                        ttstr filename(FileName);
+                        FileName.~tTJSString();
+                        free(this);
+                        TVPThrowExceptionMessage(TJS_W("File Writing Error: %1"), filename);
+                }
+                delete MemBuffer;
     }
     if (Handle >= 0) {
-		close(Handle);
-	}
+                close(Handle);
+        }
 
-	// push current tick as an environment noise
-	// (timing information from file accesses may be good noises)
-	uint32_t tick = TVPGetRoughTickCount32();
-	TVPPushEnvironNoise(&tick, sizeof(tick));
+        // push current tick as an environment noise
+        // (timing information from file accesses may be good noises)
+        uint32_t tick = TVPGetRoughTickCount32();
+        TVPPushEnvironNoise(&tick, sizeof(tick));
 }
 //---------------------------------------------------------------------------
 tjs_uint64 TJS_INTF_METHOD tTVPLocalFileStream::Seek(tjs_int64 offset, tjs_int whence)
 {
     if(MemBuffer) {
         return MemBuffer->Seek(offset, whence);
-	}
-	return lseek64(Handle, offset, whence);
+        }
+    if (UseReadCache) {
+        tjs_int64 target = 0;
+        if (whence == TJS_BS_SEEK_SET) {
+            target = offset;
+        } else if (whence == TJS_BS_SEEK_CUR) {
+            target = (tjs_int64)LogicalPos + offset;
+        } else if (whence == TJS_BS_SEEK_END) {
+            target = (tjs_int64)GetSize() + offset;
+        }
+        if (target < 0) target = 0;
+        LogicalPos = (tjs_uint64)target;
+        return LogicalPos;
+    }
+        return lseek64(Handle, offset, whence);
 }
 //---------------------------------------------------------------------------
 tjs_uint TJS_INTF_METHOD tTVPLocalFileStream::Read(void *buffer, tjs_uint read_size)
 {
     if(MemBuffer) {
         return MemBuffer->Read(buffer, read_size);
-	}
-    return read(Handle, buffer, read_size);
+        }
+    if (!UseReadCache) {
+        return read(Handle, buffer, read_size);
+    }
+    if (read_size == 0) return 0;
+
+    tjs_uint8 *dst = static_cast<tjs_uint8 *>(buffer);
+    tjs_uint total_read = 0;
+
+    if (CacheLen > 0 && LogicalPos >= CacheStart && LogicalPos < CacheStart + CacheLen) {
+        tjs_uint64 offset_in_cache = LogicalPos - CacheStart;
+        tjs_uint avail = CacheLen - (tjs_uint)offset_in_cache;
+        tjs_uint to_copy = (read_size < avail) ? read_size : avail;
+        memcpy(dst, ReadCacheBuf + offset_in_cache, to_copy);
+        dst += to_copy;
+        read_size -= to_copy;
+        LogicalPos += to_copy;
+        total_read += to_copy;
+        if (read_size == 0) return total_read;
+    }
+
+    if (read_size >= kLocalFileReadCacheSize) {
+        lseek64(Handle, (tjs_int64)LogicalPos, SEEK_SET);
+        ssize_t n = read(Handle, dst, read_size);
+        if (n > 0) {
+            LogicalPos += (tjs_uint64)n;
+            total_read += (tjs_uint)n;
+        }
+        return total_read;
+    }
+
+    lseek64(Handle, (tjs_int64)LogicalPos, SEEK_SET);
+    ssize_t filled = read(Handle, ReadCacheBuf, kLocalFileReadCacheSize);
+    if (filled <= 0) {
+        CacheLen = 0;
+        return total_read;
+    }
+    CacheStart = LogicalPos;
+    CacheLen = (tjs_uint)filled;
+
+    tjs_uint to_copy = (read_size < CacheLen) ? read_size : CacheLen;
+    memcpy(dst, ReadCacheBuf, to_copy);
+    LogicalPos += to_copy;
+    total_read += to_copy;
+    return total_read;
 }
 //---------------------------------------------------------------------------
 tjs_uint TJS_INTF_METHOD tTVPLocalFileStream::Write(const void *buffer, tjs_uint write_size)
 {
     if(MemBuffer) {
         return MemBuffer->Write(buffer, write_size);
-	}
+        }
     return write(Handle, buffer, write_size);
 }
 //---------------------------------------------------------------------------
@@ -853,7 +934,7 @@ void TJS_INTF_METHOD tTVPLocalFileStream::SetEndOfStorage()
 {
     if(MemBuffer) {
         return MemBuffer->SetEndOfStorage();
-	}
+        }
     lseek64(Handle, 0, SEEK_END);
 }
 //---------------------------------------------------------------------------
@@ -862,11 +943,14 @@ tjs_uint64 TJS_INTF_METHOD tTVPLocalFileStream::GetSize()
     if(MemBuffer) {
         return MemBuffer->GetSize();
     }
-	tjs_uint64 ret;
+    if (HasCachedSize) {
+        return CachedFileSize;
+    }
+        tjs_uint64 ret;
     tjs_int64 curpos = lseek64(Handle, 0, SEEK_CUR);
     ret = lseek64(Handle, 0, SEEK_END);
     lseek64(Handle, curpos, SEEK_SET);
-	return ret;
+        return ret;
 }
 //---------------------------------------------------------------------------
 
