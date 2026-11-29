@@ -920,6 +920,8 @@ protected:
 	};
 
 	virtual cocos2d::Texture2D* GetAdapterTexture(cocos2d::Texture2D* orig) override {
+		// [K2S] Flush any pending CPU pixel writes (e.g. SetPoint/GetScanLineForWrite) before presenting via cocos2d.
+		SyncPixel();
 		if (orig) {
 			if (orig->getPixelsWide() == internalW && orig->getPixelsHigh() == internalH) {
 				static_cast<AdapterTexture2D*>(orig)->update(texture);
@@ -950,7 +952,18 @@ public:
 	virtual const void * GetScanLineForRead(tjs_uint l) override;
 
 	virtual tjs_uint32 GetPoint(int x, int y) override {
-		if (PixelData) return *(uint32_t*)&PixelData[y * GetPitch() + x * 4];
+		// [K2S] Populate and reuse PixelData via GetScanLineForRead so TJS pixel loops
+		// (getMainPixel/getMaskPixel) do one full readback instead of per-pixel glReadPixels(1,1) stalls.
+		// Static opaque images are stored as TVPTextureFormat::RGB (24-bit) by CreateStaticTexture2D;
+		// GetScanLineForRead still reads back 4-byte GL_RGBA into PixelData, matching GetPitch() and [x * 4].
+		if (!PixelData && !IsCompressed && (Format == TVPTextureFormat::RGBA || Format == TVPTextureFormat::RGB)) {
+			const void *line = GetScanLineForRead(y);
+			if (line) return ((const uint32_t*)line)[x];
+		}
+		if (PixelData) {
+			PixelDataCounter = 5;
+			return *(uint32_t*)&PixelData[y * GetPitch() + x * 4];
+		}
 		unsigned long clr = 0;
 		TVPSetRenderTarget(texture);
 		glViewport(0, 0, internalW, internalH);
@@ -967,6 +980,13 @@ public:
 	virtual tjs_uint GetInternalHeight() const override { return internalH; }
 	virtual void AsTarget() {
 		assert(false);
+	}
+	virtual void InvalidatePixelCache() {
+		if (PixelData) {
+			delete[] PixelData;
+			PixelData = nullptr;
+		}
+		PixelDataCounter = 0;
 	}
 	virtual void SyncPixel() {
 		if (PixelData && --PixelDataCounter <= 0) {
@@ -1449,6 +1469,13 @@ public:
 
 	virtual void SetPoint(int x, int y, uint32_t clr) {
 		if (texture) {
+			if (PixelData) {
+				if (_scaleW == 1.f && _scaleH == 1.f) {
+					*(uint32_t*)&PixelData[y * GetPitch() + x * 4] = clr;
+				} else {
+					InvalidatePixelCache();
+				}
+			}
 			_glBindTexture2D(texture);
 			//glBindTexture(GL_TEXTURE_2D, texture);
 			glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -1559,6 +1586,15 @@ public:
 
 	virtual void SetPoint(int x, int y, tjs_uint32 clr) {
 		if (texture) {
+			// [K2S] Batch per-pixel writes into PixelData (flushed once in SyncPixel) instead of
+			// flushing + calling glTexSubImage2D(1,1) for every pixel.
+			if (Format == TVPTextureFormat::RGBA) {
+				void *line = GetScanLineForWrite(y);
+				if (line) {
+					((uint32_t*)line)[x] = clr;
+					return;
+				}
+			}
 			SyncPixel();
 			_glBindTexture2D(texture);
 			//glBindTexture(GL_TEXTURE_2D, texture);
@@ -1574,6 +1610,7 @@ public:
 				delete[]PixelData;
 				PixelData = nullptr;
 			}
+			IsTextureDirty = false;
 			InternalInit(nullptr, power_of_two(w), power_of_two(h), 0);
 		}
 		Width = w; Height = h;
@@ -1581,8 +1618,16 @@ public:
 
 	virtual bool IsStatic() override { return false; }
 
+	virtual void InvalidatePixelCache() override {
+		IsTextureDirty = false;
+		tTVPOGLTexture2D::InvalidatePixelCache();
+	}
+
 	virtual void AsTarget() override {
 		SyncPixel();
+		// Target texture is about to be modified by GPU rendering; drop any clean CPU read cache
+		// so subsequent GetPoint/GetScanLineForRead reads fresh GPU contents.
+		InvalidatePixelCache();
 		TVPSetRenderTarget(texture);
 	}
 };
@@ -1852,11 +1897,14 @@ public:
 			(uint8_t)(c >> 24)
 		};
 		if (rctar->left <= 0 && rctar->top <= 0 && rctar->get_width() >= tar->GetWidth() && rctar->get_height() >= tar->GetHeight()) {
+			tar->InvalidatePixelCache();
 			GL::glClearTexImage(tar->texture, 0, GL_RGBA, GL_UNSIGNED_BYTE, clr);
 		} else {
 			float sw, sh;
 			tar->GetScale(sw, sh);
 			if (sw != 1.f && sh != 1.f) return false;
+			tar->SyncPixel();
+			tar->InvalidatePixelCache();
 			GL::glClearTexSubImage(tar->texture, 0, rctar->left, rctar->top, 0, rctar->get_width(), rctar->get_height(),
 				1, GL_RGBA, GL_UNSIGNED_BYTE, clr);
 		}
@@ -3521,6 +3569,7 @@ public:
 	}
 
 	void CopyTexture(tTVPOGLTexture2D *dst, tTVPOGLTexture2D *src, const tTVPRect &rcsrc) {
+		src->SyncPixel();
 		if (GL::glCopyImageSubData && !src->IsCompressed &&
 			src->_scaleW == dst->_scaleW && src->_scaleH == dst->_scaleH &&
 			src->Format == dst->Format) {
@@ -3543,6 +3592,8 @@ public:
 			}
 			if (rc.get_width() == 0 || rc.get_height() == 0)
 				return;
+			dst->SyncPixel();
+			dst->InvalidatePixelCache();
 			GL::glCopyImageSubData(
 				src->texture, GL_TEXTURE_2D, 0, rc.left, rc.top, 0,
 				dst->texture, GL_TEXTURE_2D, 0, 0, 0, 0,

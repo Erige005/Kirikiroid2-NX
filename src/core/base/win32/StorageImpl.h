@@ -52,6 +52,13 @@ private:
     int Handle;
     tTVPMemoryStream *MemBuffer = nullptr;
     ttstr FileName;
+    bool UseReadCache = false;
+    tjs_uint8 *ReadCacheBuf = nullptr;
+    tjs_uint64 CacheStart = 0;
+    tjs_uint CacheLen = 0;
+    tjs_uint64 LogicalPos = 0;
+    tjs_uint64 CachedFileSize = 0;
+    bool HasCachedSize = false;
 
 public:
 	tTVPLocalFileStream(const ttstr &origname, const ttstr & localname,
